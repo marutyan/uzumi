@@ -538,7 +538,7 @@ class EditorSessionTest {
 
         assertEquals(
             listOf("予測1", "予測2", "予測3", "予測4", "apple"),
-            session.predictionBarResult()!!.candidates.map { it.value },
+            session.predictionBarLayout()!!.let { it.early + it.late }.map { it.value },
         )
         assertEquals(8, session.predictionResult()!!.candidates.size)
     }
@@ -588,7 +588,7 @@ class EditorSessionTest {
         assertTrue(session.applyPredictionResult(PredictionResult(request, candidates)))
 
         assertEquals(remaining, session.predictionResult()!!.candidates.map { it.value })
-        assertEquals(remaining.take(5), session.predictionBarResult()!!.candidates.map { it.value })
+        assertEquals(remaining.take(5), session.predictionBarLayout()!!.let { it.early + it.late }.map { it.value })
         // 重複を除いても、残った候補は元の候補IDで選べる。
         assertTrue(session.selectPrediction(request, candidateId = 4))
         assertEquals("予測1", connection.text)

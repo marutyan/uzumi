@@ -1,26 +1,68 @@
 # uzumi
 
-確定操作を減らし、誤変換をその場で直せるAndroid向け日本語IMEを目指すプロジェクトです。
+Android向けの日本語キーボード（IME）です。正しく変換されている限り確定操作なしで入力を続けられ、間違った文節だけをその場で直せることを目指しています。
 
-Phase 1の入力基盤として、Android IMEサービス、かな・英字・数字キーボード、composition、かな・カナ候補、確定・削除・カーソル・editor actionを実装しています。設定画面からIMEの有効化と切替へ進み、同じ画面のEditTextで入力を試せます。
+本人の常用に向けて開発中で、一般公開はしていません。Android 11（API 30）以上を対象とし、実機での確認はPixel 10 Proで行っています。アプリは`INTERNET`権限を持たず、入力した内容をサーバーへ送りません。
 
-漢字変換、ニューラル変換、ユーザー辞書はまだ含みません。ローカルのbuild・JVMテスト・lintは通過し、Pixel 10 Proの試用画面で基本入力を確認しました。別のアプリや機密欄との互換性はまだ未検証です。確認済みの範囲は[Phase 1のローカル検証](docs/phase1-validation.md)と[実機確認](docs/phase1-device-validation.md)に記載します。
+## 主な機能
 
-- [要求・推奨方針](docs/phase0-proposal.md)
-- [Android公式APIと制約](docs/research/android-platform.md)
-- [変換エンジンの比較](docs/research/conversion-engines.md)
-- [既存IMEのUXと評価](docs/research/ux-and-evaluation.md)
-- [ライブ変換の状態設計](docs/live-conversion-design.md)
-- [段階的な計画・進捗](plans/development-plan.md)
+- **変換**：Mozcによる漢字変換、打つたびに変換するライブ変換、文節ごとの訂正と区切りの伸縮、予測、確定した語の学習
+- **ニューラル変換**：端末内のモデルによる変換（debugビルドだけ。モデルは同梱しない）
+- **キー配列**：日本語と英字の12キー・QWERTY、数字2種類。使う配列と順番を選べる
+- **辞書**：ユーザー辞書と定型文の登録・検索・編集・削除、ファイルへの書き出しと読み込み
+- **機能バー**：貼り付け、クリップボード履歴、テキスト編集、元に戻す、絵文字・顔文字など。並べ替えられる
+- **見た目**：テーマ、背景画像、フォント、キーの形と高さ
+- **自動入力**：Androidの自動入力サービスが返す候補を候補バーに表示
 
-ユーザーが選んだ候補と安定した過去の変換を保護し、通常の入力内容をサーバーへ送らず、日々の入力速度・訂正しやすさ・見た目を優先します。
+端末内の音声入力と音声翻訳は本体だけがあり、画面のボタンにはまだつないでいません。マイクのボタンは、端末にある別の音声入力へ切り替えます。
 
-## ローカル確認
+## セットアップ
 
-Android SDKを指定できる環境で、次を実行します。
+JDK 17以上とAndroid SDK（API 36）が必要です。
+
+```sh
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+アプリを開き、画面の案内に沿ってキーボードを有効にして切り替えます。
+
+**このままでは漢字変換が入りません。** 変換エンジンの生成物はGitに含めていないため、作った場所をリポジトリ直下の`local.properties`に書くか、`-P`で渡します。指定しなくてもビルドは成功し、かな・カナの候補だけのAPKになります。
+
+```properties
+uzumi.mozcArtifactsDir=/path/to/mozc-artifacts
+uzumi.neuralArtifactsDir=/path/to/neural-artifacts
+```
+
+| 設定 | 置くもの | 作り方 |
+| --- | --- | --- |
+| `uzumi.mozcArtifactsDir` | `native_libs.zip`、`mozc.data` | [Mozcのビルド](docs/mozc-build-probe.md)、[追加辞書入りの`mozc.data`](docs/mozc-ut-dictionary.md) |
+| `uzumi.neuralArtifactsDir` | `arm64-v8a/lib*.so` | [`tools/neural/build_android.sh`](tools/neural/build_android.sh) |
+
+ニューラル変換には、別に[モデルのファイルを端末へ置く](docs/phase3a-neural-android.md#端末での準備)必要があります。モデルがなければMozcで変換します。
+
+## 開発と検証
 
 ```sh
 ./gradlew testDebugUnitTest assembleDebug lintDebug
+python3 tools/generate_emoji_picker_data.py --check
+python3 tools/phase3a/test_run_stage2.py
 ```
 
-debug APKは`app/build/outputs/apk/debug/app-debug.apk`へ生成されます。このプロジェクトは`INTERNET`権限を宣言しません。
+## フォルダ構成
+
+| 場所 | 内容 |
+| --- | --- |
+| `app/src/main/java/dev/uzumi/ime/` | IMEの本体（入力欄との接続、変換、ライブ変換、キーボード、辞書、学習、音声） |
+| `app/src/main/cpp/neural/` | ニューラル変換のJNI |
+| `app/src/debug/` | 評価と実機試験のための入口 |
+| `tools/` | データの生成、nativeのビルド、自動測定 |
+| `third_party/` | Mozcの定義とデータ、フォントなどのライセンス |
+| `docs/`、`plans/` | 設計と検証の記録、開発計画 |
+| `figures/` | 評価結果の図と生成コード |
+
+## 詳しい文書
+
+- [文書の一覧](docs/README.md)
+- [開発計画と残件](plans/development-plan.md)
+- [ライブ変換の状態設計](docs/live-conversion-design.md)
