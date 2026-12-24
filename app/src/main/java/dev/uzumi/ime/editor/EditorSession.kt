@@ -275,28 +275,9 @@ class EditorSession(
         return result.copy(candidates = candidates.filter { !it.englishVariant || keepEnglish })
     }
 
-    /**
-     * 予測を、通常の候補の上位に混ぜるものと、通常の候補の後ろに置くものに分ける。上位に混ぜるのは、打った読みで
-     * そのまま始まる予測（読み全体の変換か続きを含む語）の最大2件だけにする。読みの先頭だけを変換する候補
-     * （partialKeyあり）、表記ゆれでだけ一致する語（しょうかい→場外）、残りの予測は後ろへ回す。予測を前に並べすぎると、
-     * 入力中の読みの本来の変換が候補バーの外へ押し出されるため。limitがあれば合計をその件数までにし、
-     * 英語表記が入らないときは最初の英語候補を最後に置く（英語候補はMozc予測の後ろに並ぶため）。
-     */
-    fun predictionLayout(limit: Int? = null): PredictionLayout? = predictionResult()?.let { result ->
-        val typed = result.request.reading
-        val early = result.candidates
-            .filter { it.partialKey == null && !it.englishVariant && (it.reading ?: typed).startsWith(typed) }
-            .take(MAX_EARLY_PREDICTIONS)
-        val rest = result.candidates.filterNot { it in early }
-        val late = if (limit == null) {
-            rest
-        } else {
-            val shown = rest.take((limit - early.size).coerceAtLeast(0))
-            val english = rest.firstOrNull(PredictionCandidate::englishVariant)
-            if (english == null || english in shown || shown.isEmpty()) shown else shown.dropLast(1) + english
-        }
-        PredictionLayout(result, early, late)
-    }
+    /** 今の入力に合う予測の並び。候補一覧ではlimitを渡さず全件を並べる。分け方は[PredictionRules.layout]で決める。 */
+    fun predictionLayout(limit: Int? = null): PredictionLayout? =
+        predictionResult()?.let { PredictionRules.layout(it, limit) }
 
     /** 候補バーに出す予測（最大5件）の並び。 */
     fun predictionBarLayout(): PredictionLayout? = predictionLayout(MAX_PREDICTIONS_IN_BAR)
@@ -368,7 +349,7 @@ class EditorSession(
         if (result.request != request || !isCurrentPredictionRequest(request)) return false
         if (result.candidates.none { it == candidate }) return false
         if (candidate.value in effectiveHiddenCandidateSurfaces()) return false
-        if (isPotentialPartialPrediction(request, candidate)) {
+        if (PredictionRules.isPotentialPartial(request, candidate)) {
             val client = predictionClient ?: return false
             pendingPredictionSelection = PendingPredictionSelection(
                 request = request,
@@ -412,36 +393,12 @@ class EditorSession(
         val remaining = if (result.request.isZeroQuery) {
             ""
         } else {
-            typedRemainingReading(result.request, mozRemaining)
+            PredictionRules.typedRemainingReading(result.request, mozRemaining)
                 ?.takeIf { it != result.request.reading }
                 ?: return false
         }
         val pendingRomaji = if (remaining.isEmpty()) "" else selection.pendingRomaji
         return commitPredictionText(selection.request, selection.candidate, remaining, pendingRomaji)
-    }
-
-    /** CandidateWindowのkeyが入力より短い場合を選択結果で確かめる候補か返す。 */
-    private fun isPotentialPartialPrediction(request: PredictionRequest, candidate: PredictionCandidate): Boolean {
-        val key = candidate.partialKey ?: return false
-        if (request.isZeroQuery || candidate.id == null || candidate.englishVariant) return false
-        val comparable: (String) -> String = if (request.kanaModifierInsensitive) {
-            { value -> KanaModifier.stripModifiers(value) }
-        } else {
-            { value -> value }
-        }
-        val typed = comparable(request.reading)
-        val candidateKey = comparable(key)
-        return candidateKey.isNotEmpty() && typed.startsWith(candidateKey) && typed.length > candidateKey.length
-    }
-
-    /** Mozcのpreeditに残った読みを、必要なら12キーの入力表記へ対応づけて返す。 */
-    private fun typedRemainingReading(request: PredictionRequest, remaining: String): String? {
-        if (request.reading.endsWith(remaining)) return remaining
-        if (!request.kanaModifierInsensitive) return null
-        val clusters = GraphemeClusters.split(remaining).size
-        if (clusters == 0) return null
-        val typed = GraphemeClusters.split(request.reading).takeLast(clusters).joinToString("")
-        return typed.takeIf { KanaModifier.stripModifiers(it) == KanaModifier.stripModifiers(remaining) }
     }
 
     /** 候補を確定し、実際に残った読みがあれば新しい未確定compositionへ戻す。 */
@@ -2299,24 +2256,9 @@ class EditorSession(
         val pendingRomaji: String,
     )
 
-    /** 予測の表示順。earlyは通常の候補の上位（MAX_REGULAR_BEFORE_PREDICTIONS件）の直後、lateは通常の候補の後ろに並べる。 */
-    data class PredictionLayout(
-        val result: PredictionResult,
-        val early: List<PredictionCandidate>,
-        val late: List<PredictionCandidate>,
-    ) {
-        companion object {
-            /** 予測より前に置く通常の候補の数。入力中の読みの本来の変換を左端に保つ。 */
-            const val MAX_REGULAR_BEFORE_PREDICTIONS = 3
-        }
-    }
-
     private companion object {
         /** 候補バーに並べる予測候補数。∨で開く一覧はこの上限を使わない。 */
         const val MAX_PREDICTIONS_IN_BAR = 5
-
-        /** 通常の候補の上位に混ぜる予測の数。 */
-        private const val MAX_EARLY_PREDICTIONS = 2
 
         /** 左ドラッグで行頭を探すときに読む、カーソル前の最大文字数。これより長い行はこの長さだけ消す。 */
         const val LINE_DELETE_MAX_CHARS = 1_000
