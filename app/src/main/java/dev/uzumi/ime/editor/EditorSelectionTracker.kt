@@ -61,7 +61,7 @@ internal class EditorSelectionTracker(initialAnchor: Int, initialFocus: Int) {
     /** compositionを消した後も、先に送った選択通知を遅延判定できるよう残す。 */
     fun rememberStaleComposition(geometry: CompositionGeometry) {
         staleCompositions += geometry
-        while (staleCompositions.size > MAX_PENDING_NOTIFICATIONS) staleCompositions.removeAt(0)
+        while (staleCompositions.size > MAX_STALE_COMPOSITIONS) staleCompositions.removeAt(0)
     }
 
     /** 以前のcompositionへの遅延通知なら、その記録を一つ消してtrueを返す。 */
@@ -87,7 +87,7 @@ internal class EditorSelectionTracker(initialAnchor: Int, initialFocus: Int) {
     /** 確定や削除の後にEditorから届くはずの選択範囲の移動を、送った順に残す。 */
     fun recordCommitted(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int) {
         committedSelections += SelectionTransition(oldStart, oldEnd, newStart, newEnd)
-        while (committedSelections.size > MAX_PENDING_NOTIFICATIONS) committedSelections.removeAt(0)
+        while (committedSelections.size > MAX_STALE_COMPOSITIONS) committedSelections.removeAt(0)
     }
 
     /** 遅延した確定通知なら、連続する自己遷移をまとめて消費してtrueを返す。Editorが複数の操作を一つの通知にまとめて送る場合に対応する。 */
@@ -115,7 +115,7 @@ internal class EditorSelectionTracker(initialAnchor: Int, initialFocus: Int) {
          * 2〜4打鍵分の遅れしか照合できない。照合できない遅延通知は外部の変更とみなしてcompositionを
          * 確定・破棄するので、速い連続入力でも誤って確定しないよう32（8打鍵以上）にする。
          */
-        const val MAX_PENDING_NOTIFICATIONS = 32
+        const val MAX_STALE_COMPOSITIONS = 32
     }
 }
 
