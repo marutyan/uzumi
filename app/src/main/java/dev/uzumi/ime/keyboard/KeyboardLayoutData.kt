@@ -181,21 +181,6 @@ object KeyboardLayoutData {
     }
 
     /**
-     * QWERTYの文字をShift状態に応じて変換する。
-     *
-     * @param char 基準となるアルファベット文字
-     * @param isShifted Shiftが有効（大文字）かどうか
-     * @return 変換後の文字列
-     */
-    fun getQwertyChar(char: Char, isShifted: Boolean): String {
-        return if (isShifted) {
-            char.uppercaseChar().toString()
-        } else {
-            char.lowercaseChar().toString()
-        }
-    }
-
-    /**
      * QWERTYの文字キーの行。1行目は数字、4行目の両脇には切替と削除が入る。Simejiの5行配列に合わせる。
      */
     val QWERTY_ROWS: List<String> = listOf("1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm")

@@ -2,7 +2,6 @@ package dev.uzumi.ime
 
 import android.annotation.SuppressLint
 import android.content.Intent
-import android.content.ClipboardManager
 import android.graphics.drawable.Icon
 import android.inputmethodservice.InputMethodService
 import android.os.Bundle
@@ -11,7 +10,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.SpannableString
 import android.text.Spanned
-import android.text.TextUtils
 import android.text.style.BackgroundColorSpan
 import android.util.Size
 import android.view.Gravity
@@ -31,7 +29,6 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.inline.InlineContentView
 import android.widget.inline.InlinePresentationSpec
 import androidx.autofill.inline.UiVersions
@@ -49,16 +46,8 @@ import dev.uzumi.ime.conversion.NeuralModelSpec
 import dev.uzumi.ime.conversion.PredictionCandidate
 import dev.uzumi.ime.conversion.PredictionCommitResult
 import dev.uzumi.ime.conversion.PredictionResult
-import dev.uzumi.ime.clipboard.ClipboardHistoryCapturePolicy
-import dev.uzumi.ime.clipboard.ClipboardHistoryIdentity
-import dev.uzumi.ime.clipboard.ClipboardHistoryItem
-import dev.uzumi.ime.clipboard.ClipboardHistoryRules
-import dev.uzumi.ime.clipboard.ClipboardHistoryStore
-import dev.uzumi.ime.clipboard.ClipboardHistoryStores
 import dev.uzumi.ime.dictionary.UserDictionaries
 import dev.uzumi.ime.dictionary.UserDictionaryCategory
-import dev.uzumi.ime.clipboard.RecentClipboard
-import dev.uzumi.ime.clipboard.RecentClipboardRules
 import dev.uzumi.ime.editor.AndroidInputConnectionPort
 import dev.uzumi.ime.editor.EditorSession
 import dev.uzumi.ime.editor.EditPanelAction
@@ -66,6 +55,8 @@ import dev.uzumi.ime.editor.EditPanelContextAction
 import dev.uzumi.ime.editor.EditPanelRules
 import dev.uzumi.ime.editor.InlineAutofillPolicy
 import dev.uzumi.ime.editor.InputFieldPolicy
+import dev.uzumi.ime.editor.PredictionLayout
+import dev.uzumi.ime.editor.PredictionRules
 import dev.uzumi.ime.evaluation.ConversionProgress
 import dev.uzumi.ime.evaluation.CorrectnessJudge
 import dev.uzumi.ime.evaluation.EvaluationCounter
@@ -171,7 +162,6 @@ class UzumiInputMethodService : InputMethodService() {
     private var candidateActionPanel: CandidateActionPanel? = null
     private var toolbarPanel: ToolbarTilePanel? = null
     private var templatePanel: TemplatePickerPanel? = null
-    private var clipboardHistoryPanel: ClipboardHistoryPanel? = null
     // 編集パネルはキーボード面へ重ね、選択モードをIME表示中だけ保持する。
     private var editPanel: EditPanelView? = null
     private var editPanelSelectionMode = false
@@ -186,16 +176,6 @@ class UzumiInputMethodService : InputMethodService() {
     private var observedBottomInsetPx = 0
     private var builtInputLayout: Pair<Int, Float>? = null
     private var toolbarViews: ToolbarBarViews? = null
-    // クリップボード本文はRecentClipboardの一時候補にだけ保持し、ログや設定へ保存しない。
-    private var recentClipboard: RecentClipboard? = null
-    // 本文をIME表示中だけ取得し、他の設定・履歴とは分けたnoBackupFilesDirへ保存する。
-    private val clipboardHistoryStore: ClipboardHistoryStore
-        get() = ClipboardHistoryStores.get(this)
-    private var clipboardSuggestion: RecentClipboard.Suggestion? = null
-    private var clipboardExpiry: Runnable? = null
-    private var clipboardHistoryExpiry: Runnable? = null
-    private var clipboardHistorySessionEpoch: Long? = null
-    private var clipboardSuggestionSessionEpoch: Long? = null
     private var inputViewVisible = false
     // Inline Autofill候補の表示部品。中身はOSが描画し、IMEは読まない（ログ・計数・学習・設定へ送らない）。
     private var inlineSuggestions: List<InlineSuggestionItem> = emptyList()
@@ -217,6 +197,19 @@ class UzumiInputMethodService : InputMethodService() {
     private var lastSessionEpoch = 0L
     // Phase 2cの評価用計数。debugビルドの受信口で開始したときだけ数え、既定では何もしない。
     private val evaluation = EvaluationCounter.shared
+    // コピーの監視、貼り付けの提案、履歴と、その期限のタイマー。
+    private val clipboard = ClipboardController(
+        context = this,
+        handler = mainHandler,
+        evaluation = evaluation,
+        currentSession = { session },
+        currentPolicy = { currentPolicy },
+        isInputViewVisible = { inputViewVisible },
+        refreshCandidates = ::refreshCandidates,
+        refreshEditPanelState = ::refreshEditPanelState,
+        hideOtherOverlays = { hideKeyboardOverlays(except = KeyboardOverlay.CLIPBOARD_HISTORY) },
+        scheduleConversionTimeout = ::scheduleConversionTimeout,
+    )
     // 評価で選んだモデルの推論serviceとの接続。Mozcだけ（製品の既定）ならnull。
     private var neuralConnection: NeuralRuntimeConnection? = null
     // 最後に適用したライブ変換の結果の要求と、適用した時刻（System.nanoTime）。評価用の報告の照合にだけ使う。
@@ -339,7 +332,7 @@ class UzumiInputMethodService : InputMethodService() {
         VoiceInputServiceBridge.translationStarter = ::startVoiceTranslation
         VoiceInputServiceBridge.stopper = ::stopVoiceInput
         VoiceInputServiceBridge.canceller = ::cancelVoiceInput
-        scheduleClipboardHistoryExpiry()
+        clipboard.scheduleHistoryExpiry()
     }
 
     /** 保留中のUI更新と履歴期限timerを捨て、エンジン側sessionを破棄してworkerを止める。 */
@@ -355,9 +348,7 @@ class UzumiInputMethodService : InputMethodService() {
         voiceRecognizer = null
         voiceTranslator?.destroy()
         voiceTranslator = null
-        stopClipboardObservation()
-        clipboardHistoryExpiry?.let(mainHandler::removeCallbacks)
-        clipboardHistoryExpiry = null
+        clipboard.destroy()
         closeSession()
         applyNeuralSelection(null, restarting = false)
         mainHandler.removeCallbacksAndMessages(null)
@@ -482,10 +473,9 @@ class UzumiInputMethodService : InputMethodService() {
         templatePanel = TemplatePickerPanel(this).also { panel ->
             keyboardArea.addView(panel, FrameLayout.LayoutParams(match, match))
         }
-        clipboardHistoryPanel = ClipboardHistoryPanel(this).also { panel ->
+        clipboard.attachHistoryPanel(ClipboardHistoryPanel(this).also { panel ->
             keyboardArea.addView(panel, FrameLayout.LayoutParams(match, match))
-        }
-        clipboardHistorySessionEpoch = null
+        })
         candidateActionPanel = CandidateActionPanel(this).also { actionPanel ->
             keyboardArea.addView(actionPanel, FrameLayout.LayoutParams(match, match))
         }
@@ -609,7 +599,7 @@ class UzumiInputMethodService : InputMethodService() {
             romajiInputEnabled = romaji,
             kanaToggleWindowMillis = UzumiSettings.inputTuning(this).toggleWindowMillis.toLong(),
         )
-        if (inputViewVisible) refreshClipboardSuggestion()
+        if (inputViewVisible) clipboard.refreshSuggestion()
         applyPolicyToKeyboard()
         refreshCandidates()
     }
@@ -624,7 +614,7 @@ class UzumiInputMethodService : InputMethodService() {
         ) {
             setInputView(onCreateInputView())
         }
-        startClipboardObservation()
+        clipboard.startObservation()
         voiceInputMethod = findEnabledVoiceInputMethod()
         applyPolicyToKeyboard()
         refreshCandidates()
@@ -683,7 +673,7 @@ class UzumiInputMethodService : InputMethodService() {
         cancelVoiceInput()
         keyboardPanel?.cancelPendingInput()
         hideKeyboardOverlays()
-        stopClipboardObservation()
+        clipboard.stopObservation()
         clearInlineSuggestions()
         super.onFinishInputView(finishingInput)
     }
@@ -694,7 +684,7 @@ class UzumiInputMethodService : InputMethodService() {
         cancelVoiceInput()
         keyboardPanel?.cancelPendingInput()
         hideKeyboardOverlays()
-        stopClipboardObservation()
+        clipboard.stopObservation()
         closeSession()
         clearInlineSuggestions()
         currentPolicy = null
@@ -977,218 +967,6 @@ class UzumiInputMethodService : InputMethodService() {
         )
     }
 
-    /** IME表示中だけクリップボード変更を監視し、貼り付け提案と履歴を更新する。 */
-    private fun startClipboardObservation() {
-        val manager = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        val observer = recentClipboard ?: RecentClipboard(manager, onClipboardChanged = {
-            val identity = recentClipboard?.currentHistoryIdentity()
-            val capturePolicy = clipboardHistoryCapturePolicy()
-            val historyEnabled = UzumiSettings.isClipboardHistoryEnabled(this)
-            val visibleAtChange = inputViewVisible
-            mainHandler.post {
-                // OFFの間も本文を読まずに処理済みとして記録し、ONへ戻した後に保存しないようにする。
-                if (identity != null && visibleAtChange) {
-                    captureClipboardHistory(identity, capturePolicy, historyEnabled)
-                }
-                if (inputViewVisible) refreshClipboardSuggestion()
-            }
-        }).also { recentClipboard = it }
-        if (observer.startObserving()) {
-            captureClipboardHistory()
-            scheduleClipboardHistoryExpiry()
-            refreshClipboardSuggestion()
-        } else {
-            clipboardSuggestion = null
-            clipboardSuggestionSessionEpoch = null
-            refreshCandidates()
-            refreshEditPanelState()
-        }
-    }
-
-    /** 表示中に作った候補だけを有効にし、60秒後に本文表示を含む一時状態を破棄する。 */
-    private fun refreshClipboardSuggestion() {
-        if (!inputViewVisible) return
-        clipboardExpiry?.let(mainHandler::removeCallbacks)
-        clipboardExpiry = null
-        val observer = recentClipboard ?: return
-        val suggestion = observer.currentSuggestion(sensitiveField = currentPolicy?.isSensitive == true)
-        clipboardSuggestion = suggestion
-        clipboardSuggestionSessionEpoch = session?.sessionEpoch
-        if (suggestion != null) {
-            val expiry = Runnable {
-                if (inputViewVisible && clipboardSuggestion === suggestion &&
-                    clipboardSuggestionSessionEpoch == session?.sessionEpoch
-                ) {
-                    clipboardSuggestion = null
-                    clipboardSuggestionSessionEpoch = null
-                    clipboardExpiry = null
-                    refreshCandidates()
-                    refreshEditPanelState()
-                }
-            }
-            clipboardExpiry = expiry
-            mainHandler.postDelayed(expiry, (suggestion.expiresAtMillis - System.currentTimeMillis()).coerceAtLeast(0L))
-        }
-        refreshCandidates()
-        refreshEditPanelState()
-    }
-
-    /** キーボード非表示時にclipboard監視と提案を止め、履歴期限timerは継続する。 */
-    private fun stopClipboardObservation() {
-        recentClipboard?.close()
-        clearClipboardSuggestion()
-        clipboardHistorySessionEpoch = null
-        clipboardHistoryPanel?.hide()
-        refreshEditPanelState()
-    }
-
-    /** clip通知時に観測したpolicyと識別情報を使い、機密本文や遅れて変わった欄の条件を持ち込まない。 */
-    private fun captureClipboardHistory(
-        observedIdentity: ClipboardHistoryIdentity? = null,
-        capturePolicy: ClipboardHistoryCapturePolicy = clipboardHistoryCapturePolicy(),
-        historyEnabledAtChange: Boolean = UzumiSettings.isClipboardHistoryEnabled(this),
-    ) {
-        val observer = recentClipboard
-        val identity = observedIdentity ?: observer?.currentHistoryIdentity() ?: return
-        val store = clipboardHistoryStore
-        if (store.wasHandled(identity)) return
-        if (!historyEnabledAtChange || ClipboardHistoryRules.copiedBeforeEnabled(
-                identity.timestamp,
-                UzumiSettings.clipboardHistoryEnabledSinceMillis(this),
-            )
-        ) {
-            store.markHandled(identity)
-            return
-        }
-
-        val mayStoreText = ClipboardHistoryRules.mayStoreText(
-            clipboardSensitive = identity.clipboardSensitive,
-            capturePolicy = capturePolicy,
-        )
-        if (!mayStoreText || evaluation.isRecording || !UzumiSettings.isClipboardHistoryEnabled(this) ||
-            !inputViewVisible || session?.isActive != true || observer == null
-        ) {
-            store.markHandled(identity)
-        } else {
-            val text = observer.readForHistory(identity, sensitiveField = capturePolicy.sensitiveField)
-            if (text == null) store.markHandled(identity) else store.add(identity, text)
-        }
-        scheduleClipboardHistoryExpiry()
-        if (clipboardHistoryPanel?.isShowing == true) refreshClipboardHistoryPanel()
-    }
-
-    /** clipboard listenerが届いた時点の欄・学習・評価状態を本文なしで記録する。 */
-    private fun clipboardHistoryCapturePolicy(): ClipboardHistoryCapturePolicy {
-        return ClipboardHistoryRules.capturePolicy(currentPolicy, evaluation.isRecording)
-    }
-
-    /** 履歴パネルを開ける表示状態、設定、入力欄、評価状態かを一か所で確認する。 */
-    private fun canShowClipboardHistory(): Boolean {
-        val current = session
-        return inputViewVisible && current?.isActive == true &&
-            ClipboardHistoryRules.mayShowHistory(
-                current.policy,
-                historyEnabled = UzumiSettings.isClipboardHistoryEnabled(this),
-                evaluationRecording = evaluation.isRecording,
-            )
-    }
-
-    /** キーボード面へ履歴を重ね、候補一覧や機能一覧とは同時に表示しない。 */
-    private fun showClipboardHistory() {
-        if (!canShowClipboardHistory()) return
-        hideKeyboardOverlays(except = KeyboardOverlay.CLIPBOARD_HISTORY)
-        clipboardHistorySessionEpoch = session?.sessionEpoch
-        refreshClipboardHistoryPanel()
-    }
-
-    /** 現在の履歴をパネルへ反映し、各ボタンを同じ編集セッションへ結び付ける。 */
-    private fun refreshClipboardHistoryPanel() {
-        val panel = clipboardHistoryPanel ?: return
-        val current = session
-        val epoch = clipboardHistorySessionEpoch
-        if (!panel.isShowing && epoch == null) return
-        if (!canShowClipboardHistory() || current == null || epoch != current.sessionEpoch) {
-            panel.hide()
-            clipboardHistorySessionEpoch = null
-            return
-        }
-        panel.show(
-            items = clipboardHistoryStore.readItems(),
-            onPaste = { item -> pasteClipboardHistoryItem(item, current.sessionEpoch) },
-            onPin = { item, pinned -> setClipboardHistoryPinned(item, pinned, current.sessionEpoch) },
-            onDelete = { item -> deleteClipboardHistoryItem(item, current.sessionEpoch) },
-            onClearAll = { confirmClearClipboardHistory(current.sessionEpoch) },
-            onClose = {
-                panel.hide()
-                clipboardHistorySessionEpoch = null
-            },
-        )
-        scheduleClipboardHistoryExpiry()
-    }
-
-    /** 期限切れでない同一履歴項目を、変換や学習を通さない既存の貼り付け経路へ渡す。 */
-    private fun pasteClipboardHistoryItem(item: ClipboardHistoryItem, sessionEpoch: Long) {
-        val current = session ?: return
-        if (!canShowClipboardHistory() || current.sessionEpoch != sessionEpoch) return
-        val stored = clipboardHistoryStore.readItems().firstOrNull {
-            it.text == item.text && it.copiedAtMillis == item.copiedAtMillis
-        } ?: return
-        if (!current.pasteText(stored.text)) return
-        clipboardHistoryPanel?.hide()
-        clipboardHistorySessionEpoch = null
-        scheduleConversionTimeout(current)
-        refreshCandidates()
-    }
-
-    /** 選んだ履歴の固定状態を更新し、期限切れを含む最新一覧を再描画する。 */
-    private fun setClipboardHistoryPinned(item: ClipboardHistoryItem, pinned: Boolean, sessionEpoch: Long) {
-        if (!canShowClipboardHistory() || session?.sessionEpoch != sessionEpoch) return
-        clipboardHistoryStore.setPinned(item.text, pinned)
-        refreshClipboardHistoryPanel()
-        refreshCandidates()
-    }
-
-    /** 選んだ履歴を削除し、現在clipの処理済み識別情報を維持する。 */
-    private fun deleteClipboardHistoryItem(item: ClipboardHistoryItem, sessionEpoch: Long) {
-        if (!canShowClipboardHistory() || session?.sessionEpoch != sessionEpoch) return
-        clipboardHistoryStore.delete(item.text)
-        refreshClipboardHistoryPanel()
-        // 消した履歴を、最近コピーした文字の段からも消す。
-        refreshCandidates()
-    }
-
-    /** 全削除前に確認し、同じ現在clipが次回表示時に再追加されないよう識別情報を残す。 */
-    private fun confirmClearClipboardHistory(sessionEpoch: Long) {
-        if (!canShowClipboardHistory() || session?.sessionEpoch != sessionEpoch) return
-        clipboardHistoryPanel?.showClearConfirmation {
-            if (canShowClipboardHistory() && session?.sessionEpoch == sessionEpoch) {
-                clipboardHistoryStore.clearAll(recentClipboard?.currentHistoryIdentity())
-                refreshClipboardHistoryPanel()
-                scheduleClipboardHistoryExpiry()
-                refreshCandidates()
-            }
-        }
-    }
-
-    /** 未固定履歴の最古期限に合わせ、IME非表示や設定OFFでもサービス中は自動削除を続ける。 */
-    private fun scheduleClipboardHistoryExpiry() {
-        clipboardHistoryExpiry?.let(mainHandler::removeCallbacks)
-        clipboardHistoryExpiry = null
-        val nextExpiry = clipboardHistoryStore.nextExpiryMillis() ?: return
-        val expiry = Runnable {
-            clipboardHistoryExpiry = null
-            clipboardHistoryStore.readItems()
-            if (clipboardHistoryPanel?.isShowing == true) {
-                refreshClipboardHistoryPanel()
-            }
-            // 最近コピーした文字の段からも、期限の切れた履歴を消す。
-            if (inputViewVisible) refreshCandidates()
-            scheduleClipboardHistoryExpiry()
-        }
-        clipboardHistoryExpiry = expiry
-        mainHandler.postDelayed(expiry, (nextExpiry - System.currentTimeMillis()).coerceAtLeast(0L))
-    }
-
     /** 設定値を変えず、キーボード最小高を残した画面内のバー段数上限を返す。 */
     private fun maximumBarRows(): Int {
         val availableHeight = availableInputHeightDp()
@@ -1222,8 +1000,7 @@ class UzumiInputMethodService : InputMethodService() {
      */
     private fun refreshCandidates() {
         if (evaluation.isRecording) {
-            clipboardHistoryPanel?.hide()
-            clipboardHistorySessionEpoch = null
+            clipboard.hideHistory()
             hideEditPanel()
         }
         keyboardPanel?.setComposing(session?.hasComposition == true)
@@ -1244,7 +1021,7 @@ class UzumiInputMethodService : InputMethodService() {
         val preferences = UzumiSettings.toolbarPreferences(this)
         // 最近コピーした文字の段があるときは、貼り付けの提案もその段に出し、機能バーを隠さない。
         // 段を出さずに候補バーを出す場合は、showCandidateBarで候補バーへ提案を足す。
-        if (current?.hasComposition != true && clipboardRowCount(preferences) == 0) addClipboardSuggestion(current, leading)
+        if (current?.hasComposition != true && clipboardRowCount(preferences) == 0) clipboard.addSuggestion(views, current, leading)
         if (current?.canUndoDeletion == true) {
             leading.addView(views.chip(getString(R.string.line_delete_undo), getString(R.string.line_delete_undo_description), true) {
                 evaluation.record(OperationKind.CORRECTION)
@@ -1255,15 +1032,14 @@ class UzumiInputMethodService : InputMethodService() {
         val barLayout = current?.takeIf { predictionsShown }?.predictionBarLayout()
         val listLayout = current?.takeIf { predictionsShown }?.predictionLayout()
         val regularEntries = if (current?.isLiveMode == true) liveEntries(current, leading, trailing) else explicitEntries(current)
-        // 通常の候補の上位3件の直後に予測を最大2件混ぜ、残りの予測は通常の候補の後ろに置く。通常の候補が無いとき
-        // （次の語の予測）は予測だけが並ぶ。区切りは、予測と通常の候補が切り替わる位置に入れる。
-        val entriesFor = { layout: EditorSession.PredictionLayout? ->
+        // 区切りは、予測と通常の候補が切り替わる位置に入れる。
+        val entriesFor = { layout: PredictionLayout? ->
             val toEntry = { candidate: PredictionCandidate -> predictionEntry(current!!, layout!!.result, candidate) }
-            val top = regularEntries.take(EditorSession.PredictionLayout.MAX_REGULAR_BEFORE_PREDICTIONS)
-            val early = layout?.early.orEmpty().map(toEntry)
-            val rest = regularEntries.drop(top.size)
-            val late = layout?.late.orEmpty().map(toEntry)
-            val ordered = top + early + rest + late
+            val ordered = PredictionRules.orderCandidates(
+                regular = regularEntries,
+                early = layout?.early.orEmpty().map(toEntry),
+                late = layout?.late.orEmpty().map(toEntry),
+            )
             ordered.mapIndexed { index, entry ->
                 entry.withSectionBreak(index > 0 && entry.isPrediction != ordered[index - 1].isPrediction)
             }
@@ -1415,7 +1191,9 @@ class UzumiInputMethodService : InputMethodService() {
             if (undo != null) leading.addView(undo, 0)
         }
         // 最近コピーした文字の段を使う設定でも、候補バーを出す間はその段が見えないため、貼り付けの提案を候補バーの左に置く。
-        if (!composing && clipboardRowCount(preferences) > 0) addClipboardSuggestion(current, leading, index = 0)
+        if (!composing && clipboardRowCount(preferences) > 0) {
+            barViews?.let { clipboard.addSuggestion(it, current, leading, index = 0) }
+        }
         if (!composing) {
             leading.addView(toolbar.leftButton(ToolbarMode.NONE, ::openToolbarTiles), 0,
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT))
@@ -1490,79 +1268,18 @@ class UzumiInputMethodService : InputMethodService() {
         return (maxOf(toolbarRows, candidateRows) - toolbarRows).coerceAtLeast(0)
     }
 
-    /**
-     * 最近コピーした文字を[rows]段に並べる。コピーして間もない文字（貼り付けの提案）を強調して先頭に置き、続けて履歴を新しい順に置く。
-     * 押すとその文字を貼り付ける。履歴を出せない欄（パスワード欄など）では提案だけを出す。先頭の段の左端のボタンで履歴の一覧を開く。
-     */
+    /** 最近コピーした文字を[rows]段に並べる。先頭の段の左端のボタンで履歴の一覧を開く。 */
     private fun clipboardRows(current: EditorSession?, rows: Int): View {
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val views = barViews ?: return column
-        val suggestion = clipboardSuggestion?.takeIf { hasCurrentClipboardSuggestion(current) }
-        val historyShown = canShowClipboardHistory()
-        val sessionEpoch = current?.sessionEpoch
-        // 提案と同じコピーは履歴にも入っているため、コピーした時刻で見分けて二重に出さない。
-        val history = if (historyShown && sessionEpoch != null) {
-            clipboardHistoryStore.readItems().filter { it.copiedAtMillis != suggestion?.identity?.timestamp }
-        } else {
-            emptyList()
-        }
-        val chips = buildList<View> {
-            if (suggestion != null) {
-                add(views.chip(getString(R.string.clipboard_suggestion_label, suggestion.label),
-                    getString(R.string.clipboard_suggestion_description), true) {
-                    evaluation.record(OperationKind.OTHER)
-                    pasteFromClipboard()
-                }.apply { limitClipboardChipWidth(this) })
-            }
-            history.forEach { item ->
-                val label = RecentClipboardRules.preview(item.text, RecentClipboardRules.DEFAULT_PREVIEW_CODE_POINTS) ?: return@forEach
-                add(views.chip(label, getString(R.string.clipboard_row_item_description, label), false) {
-                    evaluation.record(OperationKind.OTHER)
-                    pasteClipboardHistoryItem(item, sessionEpoch!!)
-                }.apply { limitClipboardChipWidth(this) })
-            }
-        }
-        val emptyHint = when {
-            chips.isNotEmpty() -> null
-            historyShown -> getString(R.string.clipboard_row_empty)
-            !UzumiSettings.isClipboardHistoryEnabled(this) -> getString(R.string.clipboard_row_history_off)
-            else -> null
-        }
-        val lines = ToolbarPreferences.splitAcrossRows(chips, rows).ifEmpty { listOf(emptyList()) }
-        repeat(rows) { rowIndex ->
-            val line = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
+        val views = barViews ?: return LinearLayout(this)
+        val historyButton = views.iconButton(R.drawable.ic_content_paste, getString(R.string.toolbar_clipboard_history)) {
+            handleToolbarAction(ToolbarAction.CLIPBOARD_HISTORY)
+        }.apply {
+            layoutParams = (layoutParams as? LinearLayout.LayoutParams)?.apply {
                 gravity = Gravity.CENTER_VERTICAL
+                marginStart = (UNDO_BUTTON_MARGIN_DP * resources.displayMetrics.density).toInt()
             }
-            if (rowIndex == 0) {
-                line.addView(views.iconButton(R.drawable.ic_content_paste, getString(R.string.toolbar_clipboard_history)) {
-                    handleToolbarAction(ToolbarAction.CLIPBOARD_HISTORY)
-                }.apply {
-                    layoutParams = (layoutParams as? LinearLayout.LayoutParams)?.apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                        marginStart = (UNDO_BUTTON_MARGIN_DP * resources.displayMetrics.density).toInt()
-                    }
-                    if (!historyShown) visibility = View.INVISIBLE
-                })
-                emptyHint?.let { line.addView(views.hint(it)) }
-            }
-            lines.getOrNull(rowIndex).orEmpty().forEach(line::addView)
-            column.addView(HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(line, FrameLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                ))
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         }
-        return column
-    }
-
-    /** 長いコピーでもInline候補やほかの札の幅を残すよう、札の幅を画面幅の半分までに抑えて末尾を省略する。 */
-    private fun limitClipboardChipWidth(chip: TextView) {
-        chip.maxLines = 1
-        chip.ellipsize = TextUtils.TruncateAt.END
-        chip.maxWidth = resources.displayMetrics.widthPixels / 2
+        return clipboard.createRows(views, current, rows, historyButton)
     }
 
     /** バーの領域を設定した段数の高さで表示する。候補や機能が少なくても高さを変えず、キーボードの上下動を防ぐ。 */
@@ -1592,9 +1309,9 @@ class UzumiInputMethodService : InputMethodService() {
         val reason = when (action) {
             // 明示的な貼り付けは60秒の自動提案期限に縛らず、テキストclipがある間は出す。
             ToolbarAction.PASTE -> if (inputActive &&
-                (hasCurrentClipboardSuggestion(current) || recentClipboard?.hasCurrentText() == true)
+                (clipboard.hasSuggestionFor(current) || clipboard.hasCurrentText())
             ) null else R.string.toolbar_unavailable_paste
-            ToolbarAction.CLIPBOARD_HISTORY -> if (canShowClipboardHistory()) null else R.string.toolbar_unavailable_clipboard_history
+            ToolbarAction.CLIPBOARD_HISTORY -> if (clipboard.canShowHistory()) null else R.string.toolbar_unavailable_clipboard_history
             ToolbarAction.UNDO -> if (current?.let {
                 it.canUndoDeletion || it.liveCandidateState()?.canUndo == true
             } == true) null else R.string.toolbar_unavailable_undo
@@ -1690,8 +1407,8 @@ class UzumiInputMethodService : InputMethodService() {
     private fun handleToolbarAction(action: ToolbarAction) {
         val current = session
         when (action) {
-            ToolbarAction.PASTE -> pasteFromClipboard()
-            ToolbarAction.CLIPBOARD_HISTORY -> showClipboardHistory()
+            ToolbarAction.PASTE -> clipboard.pasteCurrent()
+            ToolbarAction.CLIPBOARD_HISTORY -> clipboard.showHistory()
             ToolbarAction.EDIT -> showEditPanel()
             ToolbarAction.MICROPHONE -> switchToEnabledVoiceInputMethod()
             ToolbarAction.UNDO -> {
@@ -1891,7 +1608,7 @@ class UzumiInputMethodService : InputMethodService() {
         panel.show(
             isPassword = session?.policy?.isPassword == true,
             hasSelection = session?.hasEditPanelSelection == true,
-            hasClipboardText = inputViewVisible && recentClipboard?.hasCurrentText() == true,
+            hasClipboardText = inputViewVisible && clipboard.hasCurrentText(),
             selectionMode = editPanelSelectionMode,
         )
     }
@@ -1909,7 +1626,7 @@ class UzumiInputMethodService : InputMethodService() {
         panel.update(
             isPassword = current?.policy?.isPassword == true,
             hasSelection = current?.hasEditPanelSelection == true,
-            hasClipboardText = inputViewVisible && recentClipboard?.hasCurrentText() == true,
+            hasClipboardText = inputViewVisible && clipboard.hasCurrentText(),
             selectionMode = editPanelSelectionMode,
         )
     }
@@ -1956,48 +1673,6 @@ class UzumiInputMethodService : InputMethodService() {
         refreshEditPanelState()
     }
 
-    /** ✕で閉じた提案は同じclipでは再表示せず、通常の候補バーへ戻す。 */
-    private fun dismissClipboardSuggestion() {
-        clipboardSuggestion?.let { recentClipboard?.dismiss(it) }
-        clearClipboardSuggestion()
-        refreshCandidates()
-    }
-
-    /** 表示中の提案と期限タイマーを捨てる。 */
-    private fun clearClipboardSuggestion() {
-        clipboardExpiry?.let(mainHandler::removeCallbacks)
-        clipboardExpiry = null
-        clipboardSuggestion = null
-        clipboardSuggestionSessionEpoch = null
-    }
-
-    /** 自動提案が現在の編集セッションに対して有効かを返す。 */
-    private fun hasCurrentClipboardSuggestion(current: EditorSession?): Boolean =
-        current != null && clipboardSuggestion != null && clipboardSuggestionSessionEpoch == current.sessionEpoch
-
-    /**
-     * clipをIME本文としてそのまま貼り付ける。
-     * 自動提案の表示中はラベルと同じ世代の本文だけを貼り、提案がない場合は期限にかかわらず現在の本文を貼る。
-     */
-    private fun pasteFromClipboard() {
-        val current = session ?: return
-        if (!inputViewVisible || !current.isActive) return
-        val observer = recentClipboard ?: return
-        val suggestion = clipboardSuggestion?.takeIf { hasCurrentClipboardSuggestion(current) }
-        captureClipboardHistory()
-        val text = if (suggestion != null) observer.readForPaste(suggestion) else observer.readCurrentForPaste()
-        if (text == null) {
-            refreshClipboardSuggestion()
-            return
-        }
-        if (!inputViewVisible || session !== current || !current.isActive) return
-        current.pasteText(text)
-        suggestion?.let { observer.dismiss(it) }
-        clearClipboardSuggestion()
-        scheduleConversionTimeout(current)
-        refreshCandidates()
-    }
-
     /** 候補一覧を開く。候補を選ぶと一覧を閉じる。 */
     private fun showCandidateGrid(current: EditorSession?, entries: List<CandidateEntry>) {
         val grid = candidateGrid ?: return
@@ -2030,10 +1705,7 @@ class UzumiInputMethodService : InputMethodService() {
         if (except != KeyboardOverlay.TOOLBAR) hideToolbarPanels()
         if (except != KeyboardOverlay.HEIGHT) heightPanel?.hide()
         if (except != KeyboardOverlay.TEMPLATES) templatePanel?.hide()
-        if (except != KeyboardOverlay.CLIPBOARD_HISTORY) {
-            clipboardHistoryPanel?.hide()
-            clipboardHistorySessionEpoch = null
-        }
+        if (except != KeyboardOverlay.CLIPBOARD_HISTORY) clipboard.hideHistory()
         if (except != KeyboardOverlay.EDIT) hideEditPanel()
         if (except != KeyboardOverlay.CANDIDATE_ACTION) candidateActionPanel?.hide()
     }
@@ -2079,20 +1751,6 @@ class UzumiInputMethodService : InputMethodService() {
         isPrediction = true,
     ) {
         current.selectPrediction(result.request, candidate)
-    }
-
-    /** 待機中のクリップボード提案を予測候補より左（[index]の位置）へ置き、本文貼付と提案解除を別々に押せるようにする。 */
-    private fun addClipboardSuggestion(current: EditorSession?, leading: LinearLayout, index: Int = leading.childCount) {
-        val views = barViews ?: return
-        val suggestion = clipboardSuggestion?.takeIf { hasCurrentClipboardSuggestion(current) } ?: return
-        leading.addView(views.chip(getString(R.string.clipboard_suggestion_label, suggestion.label),
-            getString(R.string.clipboard_suggestion_description), true) {
-            evaluation.record(OperationKind.OTHER)
-            pasteFromClipboard()
-        }.apply { limitClipboardChipWidth(this) }, index)
-        leading.addView(views.iconButton(R.drawable.ic_close, getString(R.string.clipboard_suggestion_dismiss)) {
-            dismissClipboardSuggestion()
-        }, index + 1)
     }
 
     /** [index]番目の候補を選ぶ。表示したときと別の編集セッションになっていれば何もしない。 */
