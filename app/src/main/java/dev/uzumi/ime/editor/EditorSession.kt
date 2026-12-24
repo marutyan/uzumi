@@ -89,24 +89,9 @@ class EditorSession(
     // 変換が失敗・時間超過したrevision。同じ読みでの再度の変換操作はカナ候補へ戻す。
     private var failedConversionRevision: Long? = null
     private var active = true
-    private var selectionStart: Int? = if (initialSelectionStart >= 0 && initialSelectionEnd >= 0) {
-        minOf(initialSelectionStart, initialSelectionEnd)
-    } else {
-        null
-    }
-    private var selectionEnd: Int? = if (initialSelectionStart >= 0 && initialSelectionEnd >= 0) {
-        maxOf(initialSelectionStart, initialSelectionEnd)
-    } else {
-        null
-    }
-    // 編集パネルの範囲選択で、固定端と移動端の向きを保つ。
-    private var selectionAnchor: Int? = initialSelectionStart.takeIf { initialSelectionStart >= 0 && initialSelectionEnd >= 0 }
-    private var selectionFocus: Int? = initialSelectionEnd.takeIf { initialSelectionStart >= 0 && initialSelectionEnd >= 0 }
+    // 予想している選択範囲と、遅れて届く選択通知の照合に使う記録。
+    private val selectionTracker = EditorSelectionTracker(initialSelectionStart, initialSelectionEnd)
     private var compositionStart: Int? = null
-    private var expectedComposition: CompositionGeometry? = null
-    private val staleCompositions = mutableListOf<CompositionGeometry>()
-    // 確定操作の遅延通知を、後から始まったcompositionと区別するために保持する。
-    private val pendingCommittedSelections = mutableListOf<SelectionTransition>()
 
     // 12キーの同じキーの連続タップと、英字配列の入力途中のローマ字。どちらもこの編集セッションの間だけ持つ。
     private val kanaToggle = KanaKeyToggle(kanaToggleWindowMillis)
@@ -170,10 +155,10 @@ class EditorSession(
 
     /** 編集パネルの左右移動に使う、向きを保ったselectionを返す。 */
     val editPanelSelection: EditPanelSelection?
-        get() = if (active && selectionAnchor != null && selectionFocus != null) {
-            EditPanelSelection(selectionAnchor!!, selectionFocus!!)
-        } else {
-            null
+        get() {
+            val anchor = selectionTracker.anchor
+            val focus = selectionTracker.focus
+            return if (active && anchor != null && focus != null) EditPanelSelection(anchor, focus) else null
         }
 
     /** Editor上で文字範囲を選択しているかを返す。 */
@@ -399,7 +384,7 @@ class EditorSession(
         abandonPendingInput()
         deletionUndo = null
         if (request.isZeroQuery) {
-            val start = knownSelectionStart()
+            val start = selectionTracker.start
             if (!connection.commitText(candidate.value, 1)) {
                 failClosed()
                 return false
@@ -469,7 +454,7 @@ class EditorSession(
         abandonPendingInput()
         deletionUndo = null
         if (request.isZeroQuery) {
-            val start = knownSelectionStart()
+            val start = selectionTracker.start
             if (!connection.commitText(candidate.value, 1)) {
                 failClosed()
                 return false
@@ -503,7 +488,7 @@ class EditorSession(
             )
         }
         // 次の語の予測は確定済みの本文を読むため、学習禁止欄・URLやメールの欄・範囲選択中には読まない。
-        if (policy.suppressLearning || policy.isAddressLike || selectionStart == null || selectionStart != selectionEnd) {
+        if (policy.suppressLearning || policy.isAddressLike || selectionTracker.start == null || selectionTracker.hasRange) {
             return null
         }
         val preceding = connection.textBeforeCursor(PREDICTION_CONTEXT_MAX_CHARS)?.toString()
@@ -653,9 +638,7 @@ class EditorSession(
         // 変換結果の表示中に続けて入力した場合は、表示中の変換を確定してから新しい読みを始める。
         if (currentConversion() != null && !commitComposition()) return false
         noteInputSource(fromTwelveKey)
-        if (compositionStart == null && selectionStart != null && selectionEnd != null) {
-            compositionStart = minOf(selectionStart!!, selectionEnd!!)
-        }
+        if (compositionStart == null) compositionStart = selectionTracker.start
         markCompositionChanged()
         buffer.insert(value)
         if (synchronizeComposition()) return true
@@ -816,8 +799,8 @@ class EditorSession(
         if (!connection.deleteSurroundingText(deleteLength, 0)) return false
         val shiftedStart = compositionStart?.let { (it - deleteLength).coerceAtLeast(0) }
         compositionStart = shiftedStart
-        setKnownSelection(shiftedStart, shiftedStart)
-        recordExpectedComposition(CompositionGeometry(shiftedStart, ownedDisplay.length, cursorOffset = 0))
+        selectionTracker.set(shiftedStart, shiftedStart)
+        selectionTracker.recordExpectedComposition(CompositionGeometry(shiftedStart, ownedDisplay.length, cursorOffset = 0))
         return true
     }
 
@@ -828,7 +811,7 @@ class EditorSession(
     fun lineDeleteLength(): Int? {
         if (!active) return null
         if (hasComposition) return GraphemeClusters.split(ownedDisplay).size
-        if (selectionStart != null && selectionStart != selectionEnd) return null
+        if (selectionTracker.hasRange) return null
         val before = connection.textBeforeCursor(LINE_DELETE_MAX_CHARS)?.toString() ?: return null
         return GraphemeClusters.split(lineDeleteTarget(before)).size
     }
@@ -847,14 +830,14 @@ class EditorSession(
             rememberLineDeletion(reading, fromComposition = true)
             return true
         }
-        if (selectionStart != null && selectionEnd != null && selectionStart != selectionEnd) {
+        if (selectionTracker.hasRange) {
             return deleteOutsideComposition(previous = null)
         }
         val before = connection.textBeforeCursor(LINE_DELETE_MAX_CHARS)?.toString() ?: return false
         val target = lineDeleteTarget(before)
         if (target.isEmpty()) return false
-        val oldStart = selectionStart
-        val oldEnd = selectionEnd
+        val oldStart = selectionTracker.start
+        val oldEnd = selectionTracker.end
         if (!connection.deleteSurroundingText(target.length, 0)) return false
         // hostの選択通知より先に次の操作が来ても、消した後のカーソル位置を使う。
         if (oldStart != null && oldStart == oldEnd) {
@@ -900,7 +883,7 @@ class EditorSession(
             compositionStart = if (record.removedExternal.isEmpty()) {
                 record.originalCompositionStart
             } else {
-                knownSelectionStart()
+                selectionTracker.start
             }
             markCompositionChanged()
             if (!synchronizeComposition()) {
@@ -992,8 +975,8 @@ class EditorSession(
 
     /** Undoの照合に使う削除直後の状態を読む。値が足りなければ復元記録を作らない。 */
     private fun captureDeletionLocation(): DeletionLocation? {
-        val start = selectionStart ?: return null
-        val end = selectionEnd ?: return null
+        val start = selectionTracker.start ?: return null
+        val end = selectionTracker.end ?: return null
         if (start != end) return null
         val before = connection.textBeforeCursor(DELETION_CONTEXT_CHARS)?.toString() ?: return null
         val after = connection.textAfterCursor(DELETION_CONTEXT_CHARS)?.toString() ?: return null
@@ -1034,8 +1017,8 @@ class EditorSession(
 
     /** 遅れて届くEditorの選択通知を、削除操作が送った選択遷移として照合する。 */
     private fun recordExpectedExternalSelection(oldStart: Int, oldEnd: Int, cursor: Int) {
-        recordCommittedSelection(SelectionTransition(oldStart, oldEnd, cursor, cursor))
-        setKnownSelection(cursor, cursor)
+        selectionTracker.recordCommitted(oldStart, oldEnd, cursor, cursor)
+        selectionTracker.set(cursor, cursor)
     }
 
     /** compositionの後ろに削除した確定本文を、削除直後のカーソル位置へ戻す。 */
@@ -1068,15 +1051,15 @@ class EditorSession(
     private fun clearComposition(): Boolean {
         // 消した後のカーソルはcompositionの先頭になる
         val start = compositionStart
-        val oldStart = selectionStart
-        val oldEnd = selectionEnd
-        val oldGeometry = expectedComposition
+        val oldStart = selectionTracker.start
+        val oldEnd = selectionTracker.end
+        val oldGeometry = selectionTracker.expectedComposition
         if (!connection.setComposingText("", 1)) {
             failClosed()
             return false
         }
         discardCompositionWithoutEditorCall()
-        oldGeometry?.let(::rememberStaleComposition)
+        oldGeometry?.let(selectionTracker::rememberStaleComposition)
         connection.finishComposingText()
         if (start != null) {
             recordExpectedExternalSelection(oldStart ?: start, oldEnd ?: start, start)
@@ -1092,7 +1075,7 @@ class EditorSession(
             deletionUndo = null
             return connection.sendDeleteKey()
         }
-        if (selectionStart != null && selectionEnd != null && selectionStart != selectionEnd) {
+        if (selectionTracker.hasRange) {
             val selected = if (policy.isSensitive) null else connection.selectedText()?.toString()
             val accepted = connection.commitText("", 1)
             if (accepted) {
@@ -1116,8 +1099,8 @@ class EditorSession(
         val deleteLength = GraphemeClusters.previousUtf16Length(beforeCursor)
         if (deleteLength == 0) return false
         val removed = beforeCursor.substring(beforeCursor.length - deleteLength)
-        val oldStart = selectionStart
-        val oldEnd = selectionEnd
+        val oldStart = selectionTracker.start
+        val oldEnd = selectionTracker.end
         if (!connection.deleteSurroundingText(deleteLength, 0)) return false
         if (oldStart != null && oldStart == oldEnd) {
             val cursor = (oldStart - deleteLength).coerceAtLeast(0)
@@ -1166,8 +1149,8 @@ class EditorSession(
             }
             val target = start + buffer.cursorUtf16Offset()
             if (connection.setSelection(target, target)) {
-                setKnownSelection(target, target)
-                recordExpectedComposition(
+                selectionTracker.set(target, target)
+                selectionTracker.recordExpectedComposition(
                     CompositionGeometry(
                         start = start,
                         displayLength = buffer.display.length,
@@ -1197,7 +1180,7 @@ class EditorSession(
         val next = EditPanelRules.moveHorizontally(current, direction, extendSelection, adjacentLength)
         if (next == current) return false
         if (!connection.setSelection(next.anchor, next.focus)) return false
-        setKnownSelection(next.anchor, next.focus)
+        selectionTracker.set(next.anchor, next.focus)
         deletionUndo = null
         clearPredictions()
         return true
@@ -1291,7 +1274,7 @@ class EditorSession(
             deletionUndo = null
             clearPredictions()
         }
-        setKnownSelection(current.first, current.second)
+        selectionTracker.set(current.first, current.second)
         return true
     }
 
@@ -1300,13 +1283,13 @@ class EditorSession(
      * ←で選択の開始、→で終了へ畳む。選択が無いときだけ、周辺文字列の書記素幅だけ外部selectionを動かす。
      */
     private fun moveOutsideComposition(delta: Int): Boolean {
-        val selectedStart = selectionStart
-        val selectedEnd = selectionEnd
+        val selectedStart = selectionTracker.start
+        val selectedEnd = selectionTracker.end
         if (selectedStart != null && selectedEnd != null && selectedStart != selectedEnd) {
             val collapsed = if (delta < 0) selectedStart else selectedEnd
             val accepted = connection.setSelection(collapsed, collapsed)
             if (accepted) {
-                setKnownSelection(collapsed, collapsed)
+                selectionTracker.set(collapsed, collapsed)
             }
             return accepted
         }
@@ -1323,12 +1306,12 @@ class EditorSession(
         } else {
             clusters.take(count).sumOf(String::length)
         }
-        val currentSelectionEnd = selectionEnd ?: return false
+        val currentSelectionEnd = selectionTracker.end ?: return false
         val target = currentSelectionEnd + if (delta < 0) -width else width
         if (target < 0) return false
         val accepted = connection.setSelection(target, target)
         if (accepted) {
-            setKnownSelection(target, target)
+            selectionTracker.set(target, target)
         }
         return accepted
     }
@@ -1361,7 +1344,7 @@ class EditorSession(
         if (!finishPendingInput()) return false
         if (hasComposition && !commitComposition()) return false
         deletionUndo = null
-        val start = knownSelectionStart()
+        val start = selectionTracker.start
         if (!connection.commitText(text, 1)) {
             failClosed()
             return false
@@ -1679,7 +1662,7 @@ class EditorSession(
     ) {
         if (!active) return
         val hasComposingSpan = candidatesStart >= 0 && candidatesEnd >= candidatesStart
-        if (!hasComposingSpan && consumeCommittedSelection(
+        if (!hasComposingSpan && selectionTracker.consumeCommitted(
                 oldSelectionStart,
                 oldSelectionEnd,
                 newSelectionStart,
@@ -1690,20 +1673,13 @@ class EditorSession(
         }
         if (ownedDisplay.isEmpty()) {
             if (hasComposingSpan) {
-                val staleIndex = staleCompositions.indexOfFirst {
-                    it.matches(candidatesStart, candidatesEnd, newSelectionStart)
-                }
-                if (staleIndex >= 0) {
-                    staleCompositions.removeAt(staleIndex)
-                    return
-                }
+                if (selectionTracker.consumeStaleComposition(candidatesStart, candidatesEnd, newSelectionStart)) return
             }
             invalidateDeletionUndoUnlessSelectionMatches(newSelectionStart, newSelectionEnd, candidatesStart, candidatesEnd)
             resetInputSequences()
             compositionStart = null
-            clearCompositionExpectations()
-            pendingCommittedSelections.clear()
-            updateKnownSelection(newSelectionStart, newSelectionEnd)
+            selectionTracker.clearExpectations()
+            selectionTracker.set(newSelectionStart, newSelectionEnd)
             return
         }
 
@@ -1712,7 +1688,7 @@ class EditorSession(
             deletionUndo = null
             // hostがspanを終了済みなら、旧readingを次の入力で再挿入しない。
             discardCompositionWithoutEditorCall()
-            updateKnownSelection(newSelectionStart, newSelectionEnd)
+            selectionTracker.set(newSelectionStart, newSelectionEnd)
             return
         }
 
@@ -1723,22 +1699,15 @@ class EditorSession(
             return
         }
 
-        val expected = expectedComposition
+        val expected = selectionTracker.expectedComposition
         if (expected?.matches(candidatesStart, candidatesEnd, newSelectionStart) == true) {
             invalidateDeletionUndoUnlessSelectionMatches(newSelectionStart, newSelectionEnd, candidatesStart, candidatesEnd)
             if (acceptCompositionSelection(candidatesStart, newSelectionStart)) {
-                expectedComposition = expected.copy(start = candidatesStart)
-                staleCompositions.clear()
+                selectionTracker.confirmExpectedComposition(expected.copy(start = candidatesStart))
                 return
             }
         }
-        val staleIndex = staleCompositions.indexOfFirst {
-            it.matches(candidatesStart, candidatesEnd, newSelectionStart)
-        }
-        if (staleIndex >= 0) {
-            staleCompositions.removeAt(staleIndex)
-            return
-        }
+        if (selectionTracker.consumeStaleComposition(candidatesStart, candidatesEnd, newSelectionStart)) return
 
         val sameCurrentSpan = expected?.matchesSpan(candidatesStart, candidatesEnd) == true ||
             (expected == null && candidatesEnd - candidatesStart == ownedDisplay.length)
@@ -1747,7 +1716,7 @@ class EditorSession(
         }
         if (sameCurrentSpan && acceptCompositionSelection(candidatesStart, newSelectionStart)) {
             resetInputSequences()
-            recordExpectedComposition(
+            selectionTracker.recordExpectedComposition(
                 CompositionGeometry(
                     start = candidatesStart,
                     displayLength = ownedDisplay.length,
@@ -1778,8 +1747,7 @@ class EditorSession(
         liveCore?.finishField()
         markCompositionChanged()
         compositionStart = null
-        clearCompositionExpectations()
-        pendingCommittedSelections.clear()
+        selectionTracker.clearExpectations()
         connection.invalidate()
     }
 
@@ -1994,7 +1962,7 @@ class EditorSession(
 
     /** ライブ変換のcompositionを送る。訂正中のsegmentがあれば表示へ強調を付ける。 */
     private fun writeLiveComposition(text: String, cursorUtf16: Int): Boolean {
-        if (compositionStart == null && text.isNotEmpty()) compositionStart = knownSelectionStart()
+        if (compositionStart == null && text.isNotEmpty()) compositionStart = selectionTracker.start
         liveCursorUtf16 = cursorUtf16
         if (writeComposition(styleLiveComposition(text), cursorUtf16)) return true
         failClosed()
@@ -2123,7 +2091,7 @@ class EditorSession(
     private fun acceptLiveSelection(core: LiveConversionCore, start: Int, cursor: Int): Boolean {
         val offset = cursor - start
         compositionStart = start
-        setKnownSelection(cursor, cursor)
+        selectionTracker.set(cursor, cursor)
         if (offset == liveCursorUtf16) return true
         val index = core.clusterIndexForDisplayOffset(offset)
         if (index != null) {
@@ -2139,7 +2107,7 @@ class EditorSession(
 
     /** compositionを確定済みの表記へ置き換えて確定し、内部の読みを空にする。 */
     private fun commitCompositionAs(text: String): Boolean {
-        val start = compositionStart ?: knownSelectionStart()
+        val start = compositionStart ?: selectionTracker.start
         val accepted = connection.commitText(text, 1)
         if (!accepted) {
             failClosed()
@@ -2149,7 +2117,7 @@ class EditorSession(
         buffer.clear()
         markCompositionChanged()
         compositionStart = null
-        clearCompositionExpectations()
+        selectionTracker.clearCompositions()
         return true
     }
 
@@ -2203,18 +2171,18 @@ class EditorSession(
         val accepted = connection.setComposingText(text, 1)
         if (!accepted) return false
 
-        val start = compositionStart ?: selectionStart
+        val start = compositionStart ?: selectionTracker.start
         if (text.isEmpty()) {
             compositionStart = null
-            val oldGeometry = expectedComposition
-            clearCompositionExpectations()
-            oldGeometry?.let(::rememberStaleComposition)
-            setKnownSelection(start, start)
+            val oldGeometry = selectionTracker.expectedComposition
+            selectionTracker.clearCompositions()
+            oldGeometry?.let(selectionTracker::rememberStaleComposition)
+            selectionTracker.set(start, start)
             refreshDeletionLocation()
             return true
         }
 
-        recordExpectedComposition(
+        selectionTracker.recordExpectedComposition(
             CompositionGeometry(
                 start = start,
                 displayLength = text.length,
@@ -2222,7 +2190,7 @@ class EditorSession(
             ),
         )
         if (start == null) {
-            setKnownSelection(null, null)
+            selectionTracker.set(null, null)
             refreshDeletionLocation()
             return true
         }
@@ -2235,9 +2203,9 @@ class EditorSession(
             connection.setSelection(target, target)
         }
         if (selectionAccepted) {
-            setKnownSelection(target, target)
+            selectionTracker.set(target, target)
             if (target != end) {
-                recordExpectedComposition(
+                selectionTracker.recordExpectedComposition(
                     CompositionGeometry(
                         start = start,
                         displayLength = text.length,
@@ -2252,67 +2220,24 @@ class EditorSession(
 
     private fun updateExternalSelectionAfterCommit(
         text: String,
-        start: Int? = knownSelectionStart(),
+        start: Int? = selectionTracker.start,
     ) {
-        val previousStart = selectionStart
-        val previousEnd = selectionEnd
+        val previousStart = selectionTracker.start
+        val previousEnd = selectionTracker.end
         if (start == null) {
-            setKnownSelection(null, null)
+            selectionTracker.set(null, null)
             return
         }
         val destination = start + text.length
         if (previousStart != null && previousEnd != null) {
-            recordCommittedSelection(
-                SelectionTransition(
-                    oldStart = minOf(previousStart, previousEnd),
-                    oldEnd = maxOf(previousStart, previousEnd),
-                    newStart = destination,
-                    newEnd = destination,
-                ),
+            selectionTracker.recordCommitted(
+                oldStart = previousStart,
+                oldEnd = previousEnd,
+                newStart = destination,
+                newEnd = destination,
             )
         }
-        setKnownSelection(destination, destination)
-    }
-
-    /** 現在のselectionが既知なら、正規化済みの開始位置を返す。 */
-    private fun knownSelectionStart(): Int? {
-        val start = selectionStart ?: return null
-        val end = selectionEnd ?: return null
-        return minOf(start, end)
-    }
-
-    /** 不明値を0へ変換せず、既知のselectionだけを正規化して保存する。 */
-    private fun updateKnownSelection(start: Int, end: Int) {
-        setKnownSelection(start, end)
-    }
-
-    /** selectionの向きと正規化範囲を同時に保存し、不明値は不明のまま保つ。 */
-    private fun setKnownSelection(anchor: Int?, focus: Int?) {
-        if (anchor == null || focus == null || anchor < 0 || focus < 0) {
-            selectionAnchor = null
-            selectionFocus = null
-            selectionStart = null
-            selectionEnd = null
-            return
-        }
-        selectionAnchor = anchor
-        selectionFocus = focus
-        selectionStart = minOf(anchor, focus)
-        selectionEnd = maxOf(anchor, focus)
-    }
-
-    /** 現在送信したcompositionを保持し、一つ前までの通知を遅延判定へ残す。 */
-    private fun recordExpectedComposition(geometry: CompositionGeometry) {
-        expectedComposition?.takeIf { it != geometry }?.let(::rememberStaleComposition)
-        expectedComposition = geometry
-    }
-
-    /** compositionを消した後も、先に送った選択通知を遅延判定できるよう残す。 */
-    private fun rememberStaleComposition(geometry: CompositionGeometry) {
-        staleCompositions += geometry
-        while (staleCompositions.size > MAX_STALE_COMPOSITIONS) {
-            staleCompositions.removeAt(0)
-        }
+        selectionTracker.set(destination, destination)
     }
 
     /** 現在のcomposing span内にある書記素境界だけをcursorとして受け入れる。 */
@@ -2331,7 +2256,7 @@ class EditorSession(
 
         if (buffer.setCursor(clusterIndex)) markCompositionChanged()
         compositionStart = start
-        setKnownSelection(cursor, cursor)
+        selectionTracker.set(cursor, cursor)
         return true
     }
 
@@ -2342,7 +2267,7 @@ class EditorSession(
             return
         }
         discardCompositionWithoutEditorCall()
-        updateKnownSelection(selectionStart, selectionEnd)
+        selectionTracker.set(selectionStart, selectionEnd)
     }
 
     /** host側にspanがない場合に、Editorへ再送せず内部compositionだけを破棄する。 */
@@ -2352,48 +2277,7 @@ class EditorSession(
         liveCursorUtf16 = 0
         markCompositionChanged()
         compositionStart = null
-        clearCompositionExpectations()
-        pendingCommittedSelections.clear()
-    }
-
-    /** composition通知の現在値と遅延照合履歴を破棄する。 */
-    private fun clearCompositionExpectations() {
-        expectedComposition = null
-        staleCompositions.clear()
-    }
-
-    /** 確定操作後にhostから届くはずのselection遷移を順番に保持する。 */
-    private fun recordCommittedSelection(transition: SelectionTransition) {
-        pendingCommittedSelections += transition
-        while (pendingCommittedSelections.size > MAX_STALE_COMPOSITIONS) {
-            pendingCommittedSelections.removeAt(0)
-        }
-    }
-
-    /** 遅延した確定通知なら、連続する自己遷移をまとめて消費する。 */
-    private fun consumeCommittedSelection(
-        oldStart: Int,
-        oldEnd: Int,
-        newStart: Int,
-        newEnd: Int,
-    ): Boolean {
-        for (endIndex in pendingCommittedSelections.indices) {
-            val end = pendingCommittedSelections[endIndex]
-            if (!end.endsAt(newStart, newEnd)) continue
-            for (startIndex in 0..endIndex) {
-                if (!pendingCommittedSelections[startIndex].startsAt(oldStart, oldEnd)) continue
-                val isContinuous = (startIndex until endIndex).all { index ->
-                    pendingCommittedSelections[index].endsAt(
-                        pendingCommittedSelections[index + 1].oldStart,
-                        pendingCommittedSelections[index + 1].oldEnd,
-                    )
-                }
-                if (!isContinuous) continue
-                repeat(endIndex + 1) { pendingCommittedSelections.removeAt(0) }
-                return true
-            }
-        }
-        return false
+        selectionTracker.clearExpectations()
     }
 
     /** 接続結果が不明な場合に状態を破棄し、同じ本文を再送できなくする。 */
@@ -2404,8 +2288,7 @@ class EditorSession(
         liveCore?.finishField()
         markCompositionChanged()
         compositionStart = null
-        clearCompositionExpectations()
-        pendingCommittedSelections.clear()
+        selectionTracker.clearExpectations()
         connection.invalidate()
     }
 
@@ -2447,58 +2330,11 @@ class EditorSession(
         /** 「元に戻す」の前に一致を確かめる、カーソルの前後の文字数。 */
         const val DELETION_CONTEXT_CHARS = 32
 
-        /**
-         * 遅延通知の照合に残す過去composition数の上限。ライブ変換では一打鍵で読みの表示と変換結果の表示の
-         * 2回（カーソルが末尾以外なら位置の指定を加えて最大4回）書き込むため、明示変換で使っていた8では
-         * 2〜4打鍵分の遅れしか照合できない。照合できない遅延通知は外部の変更とみなしてcompositionを
-         * 確定・破棄するので、速い連続入力でも誤って確定しないよう32（8打鍵以上）にする。
-         */
-        const val MAX_STALE_COMPOSITIONS = 32
-
         /** ローマ字として組み立てる文字の範囲（ASCIIの印字可能文字）。これ以外を含む文字列はそのまま入れる。 */
         val ASCII_PRINTABLE = 0x21..0x7e
 
         /** ライブ変換で区切りや確定を意味する句読点。差し替えではなく通常の入力として入れる。 */
         val LIVE_PUNCTUATION = LiveConversionRules.TERMINAL_PUNCTUATION + LiveConversionRules.SOFT_BOUNDARY
-    }
-}
-
-/** 確定操作の前後で期待するselection範囲を表す。 */
-private data class SelectionTransition(
-    val oldStart: Int,
-    val oldEnd: Int,
-    val newStart: Int,
-    val newEnd: Int,
-) {
-    /** hostのselectionがこの遷移の開始範囲と一致するかを返す。 */
-    fun startsAt(start: Int, end: Int): Boolean {
-        if (oldStart < 0 || oldEnd < 0 || start < 0 || end < 0) return false
-        return oldStart == minOf(start, end) && oldEnd == maxOf(start, end)
-    }
-
-    /** hostのselectionがこの遷移の終了範囲と一致するかを返す。 */
-    fun endsAt(start: Int, end: Int): Boolean {
-        if (newStart < 0 || newEnd < 0 || start < 0 || end < 0) return false
-        return newStart == minOf(start, end) && newEnd == maxOf(start, end)
-    }
-}
-
-/** Editorへ送ったcompositionの範囲長と期待cursorを表す。 */
-private data class CompositionGeometry(
-    val start: Int?,
-    val displayLength: Int,
-    val cursorOffset: Int,
-) {
-    /** composing spanとcursorがこの期待値に一致するかを返す。 */
-    fun matches(candidatesStart: Int, candidatesEnd: Int, cursor: Int): Boolean {
-        return matchesSpan(candidatesStart, candidatesEnd) &&
-            cursor == candidatesStart + cursorOffset
-    }
-
-    /** cursorを除くcomposing spanがこの期待値に一致するかを返す。 */
-    fun matchesSpan(candidatesStart: Int, candidatesEnd: Int): Boolean {
-        return candidatesEnd - candidatesStart == displayLength &&
-            (start == null || start == candidatesStart)
     }
 }
 
