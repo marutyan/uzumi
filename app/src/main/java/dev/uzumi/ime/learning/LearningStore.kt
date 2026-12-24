@@ -172,7 +172,7 @@ class LearningStore(
             .take(limit)
     }
 
-    /** 保存している全語を、scoreの高い順に返す。設定画面で一覧を表示するために使う。 */
+    /** 保存している全語を、scoreの高い順に返す。保存と整理の結果を確かめるテストが使う。 */
     fun allWords(): List<LearnedWord> = synchronized(lock) {
         byReading.values.flatten().sortedByDescending { it.score }
     }
