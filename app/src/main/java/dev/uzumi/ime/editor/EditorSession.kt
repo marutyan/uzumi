@@ -361,21 +361,8 @@ class EditorSession(
             client.commitPrediction(request, candidate)
             return true
         }
-        // 全体予測を確定するときは、従来どおり未確定全体と入力途中のローマ字を置き換える。
-        abandonPendingInput()
-        deletionUndo = null
-        if (request.isZeroQuery) {
-            val start = selectionTracker.start
-            if (!connection.commitText(candidate.value, 1)) {
-                failClosed()
-                return false
-            }
-            updateExternalSelectionAfterCommit(candidate.value, start)
-        } else {
-            liveCore?.discardComposition()
-            liveCursorUtf16 = 0
-            if (!commitCompositionAs(candidate.value)) return false
-        }
+        // 全体予測を確定するときは残りの読みがなく、未確定全体と入力途中のローマ字を置き換える。
+        if (!commitPredictionText(request, candidate, remainingReading = "", pendingRomaji = "")) return false
         predictionClient?.commitPrediction(request, candidate)
         clearPredictions()
         return true
@@ -398,10 +385,12 @@ class EditorSession(
                 ?: return false
         }
         val pendingRomaji = if (remaining.isEmpty()) "" else selection.pendingRomaji
-        return commitPredictionText(selection.request, selection.candidate, remaining, pendingRomaji)
+        if (!commitPredictionText(selection.request, selection.candidate, remaining, pendingRomaji)) return false
+        clearPredictions()
+        return true
     }
 
-    /** 候補を確定し、実際に残った読みがあれば新しい未確定compositionへ戻す。 */
+    /** 予測候補を本文へ確定し、残った読みがあれば新しい未確定compositionへ戻す。予測の記録は呼び出し側が消す。 */
     private fun commitPredictionText(
         request: PredictionRequest,
         candidate: PredictionCandidate,
@@ -427,7 +416,6 @@ class EditorSession(
                 romajiComposer?.restorePending(pendingRomaji)
             }
         }
-        clearPredictions()
         return true
     }
 
