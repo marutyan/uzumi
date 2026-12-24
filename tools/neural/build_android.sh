@@ -6,6 +6,8 @@
 set -euo pipefail
 # ソース、NDK、cmake・ninjaを置いた.local-build/の場所。別の場所に置いた場合はUZUMI_LOCAL_BUILD_DIRで指定する。
 LOCAL=${UZUMI_LOCAL_BUILD_DIR:-/Users/marutyan/PrivateDev/uzumi/.local-build}
+# CMakeは相対パスをビルド先やソースの場所から探すため、相対パスの指定は実行した場所を起点に絶対パスへ直す。
+[[ $LOCAL = /* ]] || LOCAL=$PWD/$LOCAL
 COMMIT=66afb885a8ddcc0511798aec9fb5a01017941018
 SRC=$LOCAL/neural-probe/src/llama.cpp-$COMMIT
 NDK=$LOCAL/mozc-probe/mozc/src/third_party/ndk/android-ndk-r29
