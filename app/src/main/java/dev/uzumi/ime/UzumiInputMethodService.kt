@@ -1032,15 +1032,14 @@ class UzumiInputMethodService : InputMethodService() {
         val barLayout = current?.takeIf { predictionsShown }?.predictionBarLayout()
         val listLayout = current?.takeIf { predictionsShown }?.predictionLayout()
         val regularEntries = if (current?.isLiveMode == true) liveEntries(current, leading, trailing) else explicitEntries(current)
-        // 通常の候補の上位3件の直後に予測を最大2件混ぜ、残りの予測は通常の候補の後ろに置く。通常の候補が無いとき
-        // （次の語の予測）は予測だけが並ぶ。区切りは、予測と通常の候補が切り替わる位置に入れる。
+        // 区切りは、予測と通常の候補が切り替わる位置に入れる。
         val entriesFor = { layout: PredictionLayout? ->
             val toEntry = { candidate: PredictionCandidate -> predictionEntry(current!!, layout!!.result, candidate) }
-            val top = regularEntries.take(PredictionRules.MAX_REGULAR_BEFORE_PREDICTIONS)
-            val early = layout?.early.orEmpty().map(toEntry)
-            val rest = regularEntries.drop(top.size)
-            val late = layout?.late.orEmpty().map(toEntry)
-            val ordered = top + early + rest + late
+            val ordered = PredictionRules.orderCandidates(
+                regular = regularEntries,
+                early = layout?.early.orEmpty().map(toEntry),
+                late = layout?.late.orEmpty().map(toEntry),
+            )
             ordered.mapIndexed { index, entry ->
                 entry.withSectionBreak(index > 0 && entry.isPrediction != ordered[index - 1].isPrediction)
             }

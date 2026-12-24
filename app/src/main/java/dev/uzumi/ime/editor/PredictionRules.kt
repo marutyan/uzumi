@@ -4,7 +4,7 @@ import dev.uzumi.ime.conversion.PredictionCandidate
 import dev.uzumi.ime.conversion.PredictionRequest
 import dev.uzumi.ime.conversion.PredictionResult
 
-/** 予測の表示順。earlyは通常の候補の上位（[PredictionRules.MAX_REGULAR_BEFORE_PREDICTIONS]件）の直後、lateは通常の候補の後ろに並べる。 */
+/** 予測の表示順。earlyは通常の候補の上位の直後、lateは通常の候補の後ろに、[PredictionRules.orderCandidates]で並べる。 */
 data class PredictionLayout(
     val result: PredictionResult,
     val early: List<PredictionCandidate>,
@@ -14,7 +14,7 @@ data class PredictionLayout(
 /** 予測の並び順と、読みの一部だけを変換する予測の扱いを、編集セッションの状態を使わずに決める規則。 */
 internal object PredictionRules {
     /** 予測より前に置く通常の候補の数。入力中の読みの本来の変換を左端に保つ。 */
-    const val MAX_REGULAR_BEFORE_PREDICTIONS = 3
+    private const val MAX_REGULAR_BEFORE_PREDICTIONS = 3
 
     /** 通常の候補の上位に混ぜる予測の数。 */
     private const val MAX_EARLY_PREDICTIONS = 2
@@ -41,6 +41,13 @@ internal object PredictionRules {
         }
         return PredictionLayout(result, early, late)
     }
+
+    /**
+     * 通常の候補の上位3件、[early]、残りの通常の候補、[late]の順に並べる。候補バーと候補一覧の並びを同じ規則にする。
+     * 通常の候補が無いとき（次の語の予測）は予測だけが並ぶ。
+     */
+    fun <T> orderCandidates(regular: List<T>, early: List<T>, late: List<T>): List<T> =
+        regular.take(MAX_REGULAR_BEFORE_PREDICTIONS) + early + regular.drop(MAX_REGULAR_BEFORE_PREDICTIONS) + late
 
     /** CandidateWindowのkeyが入力より短く、残りの読みをMozcの確定応答で確かめる必要がある候補かを返す。 */
     fun isPotentialPartial(request: PredictionRequest, candidate: PredictionCandidate): Boolean {
