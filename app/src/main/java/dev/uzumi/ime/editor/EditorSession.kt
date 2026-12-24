@@ -316,11 +316,6 @@ class EditorSession(
     /** 候補バーに出す予測（最大5件）の並び。 */
     fun predictionBarLayout(): PredictionLayout? = predictionLayout(MAX_PREDICTIONS_IN_BAR)
 
-    /** 候補バーに出す予測（最大5件）を、上位に混ぜるもの、後ろに置くものの順で返す。 */
-    fun predictionBarResult(): PredictionResult? = predictionBarLayout()?.let { layout ->
-        layout.result.copy(candidates = layout.early + layout.late)
-    }
-
     /** 予測の右に並ぶ通常の候補の表記。ライブ変換では注目segmentの候補、それ以外は明示変換・基本候補。 */
     private fun regularCandidateValues(): List<String> =
         liveCandidateState()?.choices?.map { it.value } ?: candidateOptions().map { it.value }

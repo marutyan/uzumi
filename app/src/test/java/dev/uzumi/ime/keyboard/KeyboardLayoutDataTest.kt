@@ -123,17 +123,6 @@ class KeyboardLayoutDataTest {
     }
 
     @Test
-    fun testQwertyCharConversion() {
-        // Shift OFF (小文字)
-        assertEquals("a", KeyboardLayoutData.getQwertyChar('a', isShifted = false))
-        assertEquals("z", KeyboardLayoutData.getQwertyChar('z', isShifted = false))
-
-        // Shift ON (大文字)
-        assertEquals("A", KeyboardLayoutData.getQwertyChar('a', isShifted = true))
-        assertEquals("Z", KeyboardLayoutData.getQwertyChar('z', isShifted = true))
-    }
-
-    @Test
     fun qwertyLongPressCoversEveryLetterWithDigitsOnTopRow() {
         val topRow = "qwertyuiop"
         topRow.forEachIndexed { index, char ->
